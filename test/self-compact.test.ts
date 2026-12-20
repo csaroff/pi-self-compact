@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import selfCompactExtension from "../index.ts";
+import { extractLedger, formatLedger } from "../src/ledger.ts";
+import { buildSystemPromptSection, NudgeTracker } from "../src/nudges.ts";
+import { runRecall } from "../src/recall.ts";
+import { buildCompactTail } from "../src/tail.ts";
+
+function userEntry(id: string, text: string): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: "2026-12-20T00:00:00.000Z",
+    message: {
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: 1,
+    },
+  } as unknown as SessionEntry;
+}
+
+function assistantEntry(
+  id: string,
+  parts: Array<
+    | { type: "text"; text: string }
+    | { type: "thinking"; thinking: string }
+    | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }
+  >,
+): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: "2026-12-20T00:00:01.000Z",
+    message: {
+      role: "assistant",
+      content: parts,
+      timestamp: 2,
+    },
+  } as unknown as SessionEntry;
+}
+
+function toolResultEntry(id: string, toolName: string, text: string): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: "2026-12-20T00:00:02.000Z",
+    message: {
+      role: "toolResult",
+      toolCallId: `call-${id}`,
+      toolName,
+      content: [{ type: "text", text }],
+      isError: false,
+      timestamp: 3,
+    },
+  } as unknown as SessionEntry;
+}
+
+function customEntry(id: string, customType: string, content: string): SessionEntry {
+  return {
+    type: "custom_message",
+    id,
+    parentId: null,
+    timestamp: "2026-12-20T00:00:03.000Z",
+    customType,
+    content,
+    display: false,
+  } as unknown as SessionEntry;
+}
+
+test("deterministic ledger extracts files (including codemode), commits, and user messages cumulatively", () => {
+  const entries: SessionEntry[] = [
+    userEntry("e0", "Fix the auth bug in session refresh"),
+    assistantEntry("e1", [
+      { type: "toolCall", id: "c1", name: "read", arguments: { path: "/repo/src/auth/session.ts" } },
+      { type: "toolCall", id: "c2", name: "edit", arguments: { path: "/repo/src/auth/session.ts" } },
+      { type: "toolCall", id: "c3", name: "write", arguments: { path: "/repo/src/auth/refresh.test.ts" } },
+      {
+        type: "toolCall",
+        id: "c4",
+        name: "codemode",
+        arguments: {
+          code: `// goal: inspect token helper\nawait tools.read({ path: "/repo/src/auth/token.ts" });`,
+        },
+      },
+      { type: "toolCall", id: "c5", name: "bash", arguments: { command: "git commit -m 'fix: refresh token'" } },
+    ]),
+    toolResultEntry("e2", "bash", "[main 9ab12cd] fix: refresh token\n 2 files changed"),
+    // Internal nudges should never show up in user messages
+    customEntry("e3", "self-compact-nudge", "[Context ~70%] ..."),
+  ];
+
+  const ledger = extractLedger(entries);
+  assert.deepEqual(ledger.createdFiles, ["/repo/src/auth/refresh.test.ts"]);
+  assert.deepEqual(ledger.modifiedFiles, ["/repo/src/auth/session.ts"]);
+  // session.ts was modified so it should not be duplicated in readFiles
+  assert.deepEqual(ledger.readFiles, ["/repo/src/auth/token.ts"]);
+  assert.deepEqual(ledger.commits, [{ hash: "9ab12cd", subject: "fix: refresh token" }]);
+  assert.deepEqual(ledger.userMessages, ["Fix the auth bug in session refresh"]);
+
+  const formatted = formatLedger(ledger);
+  assert.match(formatted, /Root: `\/repo\/src\/auth\/`/);
+  assert.match(formatted, /- Created: refresh\.test\.ts/);
+  assert.match(formatted, /- Modified: session\.ts/);
+  assert.match(formatted, /- Read: token\.ts/);
+  assert.match(formatted, /- `9ab12cd`: fix: refresh token/);
+});
+
+test("compact tail keeps only complete turns within budget, strips thinking, collapses skills, and tags (#N) breadcrumbs", () => {
+  const entries: SessionEntry[] = [
+    userEntry("e0", "First old turn that should be dropped when budget is tight"),
+    assistantEntry("e1", [
+      { type: "thinking", thinking: "secret chain of thought that must be stripped" },
+      { type: "text", text: "Handled first turn." },
+    ]),
+    userEntry(
+      "e2",
+      'Second turn with <skill name="slack">huge skill body</skill> attached',
+    ),
+    assistantEntry("e3", [
+      { type: "thinking", thinking: "more private thinking" },
+      { type: "text", text: "Updating auth and running tests." },
+      { type: "toolCall", id: "c1", name: "edit", arguments: { path: "src/auth.ts" } },
+      {
+        type: "toolCall",
+        id: "c2",
+        name: "codemode",
+        arguments: { code: "// goal: run targeted checks\nreturn 1;" },
+      },
+      // compact_context itself should not be echoed as a breadcrumb
+      { type: "toolCall", id: "c3", name: "compact_context", arguments: { handoff: "..." } },
+    ]),
+    toolResultEntry("e4", "edit", "huge raw tool output omitted from tail"),
+  ];
+
+  // Budget large enough for turn 2, too small for both turns
+  const tight = buildCompactTail(entries, 240);
+  assert.equal(tight.keptTurns, 1);
+  assert.match(tight.text, /last 1 complete turn/);
+  assert.doesNotMatch(tight.text, /First old turn/);
+  assert.doesNotMatch(tight.text, /private thinking/);
+  assert.doesNotMatch(tight.text, /huge skill body/);
+  assert.doesNotMatch(tight.text, /compact_context/);
+  assert.match(tight.text, /\[skill: slack\]/);
+  assert.match(tight.text, /\* edit "src\/auth\.ts" \(#3\)/);
+  assert.match(tight.text, /\* codemode "goal: run targeted checks" \(#3\)/);
+
+  // keepTailChars = 0 drops the tail cleanly
+  const dropped = buildCompactTail(entries, 0);
+  assert.equal(dropped.keptTurns, 0);
+  assert.equal(dropped.text, "");
+});
+
+test("recall supports query search, range listing, and exact #N expansion", () => {
+  const entries: SessionEntry[] = [
+    userEntry("e0", "Use port 8443 for the local proxy"),
+    assistantEntry("e1", [{ type: "text", text: "Configured proxy on port 8443." }]),
+    toolResultEntry("e2", "bash", "ERROR: EADDRINUSE 127.0.0.1:8443"),
+  ];
+
+  const queryRes = runRecall(entries, { query: "EADDRINUSE" });
+  assert.match(queryRes, /#2 \[toolResult:bash\]/);
+  assert.match(queryRes, /EADDRINUSE/);
+
+  const rangeRes = runRecall(entries, { range: [0, 2] });
+  assert.match(rangeRes, /#0 \[user\] Use port 8443/);
+  assert.match(rangeRes, /#1 \[assistant\] Configured proxy/);
+
+  const expandRes = runRecall(entries, { expand: [2] });
+  assert.match(expandRes, /=== #2 \[toolResult:bash\] ===/);
+  assert.match(expandRes, /127\.0\.0\.1:8443/);
+});
+
+test("nudge tracker fires one-shot at 70% and 87%, resets on compaction, and system prompt stays static", () => {
+  const tracker = new NudgeTracker();
+  assert.equal(tracker.check(50), null);
+  assert.match(tracker.check(70) ?? "", /~70%/);
+  assert.equal(tracker.check(75), null); // one-shot
+  assert.match(tracker.check(88) ?? "", /~88%/);
+  assert.equal(tracker.check(92), null); // one-shot
+
+  tracker.reset();
+  assert.match(tracker.check(71) ?? "", /~71%/);
+
+  const prompt = buildSystemPromptSection(272_000);
+  assert.match(prompt, /~272k tokens/);
+  assert.match(prompt, /You should call `compact_context` even before a nudge/);
+});
+
+test("end-to-end extension flow: compact_context -> agent_end -> session_before_compact -> auto-continue + lazy recall activation", async () => {
+  const handlers = new Map<string, Array<(...args: any[]) => any>>();
+  const tools = new Map<string, any>();
+  const sentMessages: any[] = [];
+  let activeTools = ["read", "bash", "compact_context"];
+
+  const fakePi = {
+    on(event: string, fn: (...args: any[]) => any) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+    },
+    registerTool(def: any) {
+      tools.set(def.name, def);
+    },
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => {
+      activeTools = [...next];
+    },
+    sendMessage(msg: any, opts: any) {
+      sentMessages.push({ msg, opts });
+    },
+  };
+
+  selfCompactExtension(fakePi as any);
+
+  // Recall must start inactive (defaultActive: false)
+  assert.equal(tools.get("recall").defaultActive, false);
+  assert.equal(activeTools.includes("recall"), false);
+
+  const branchEntries: SessionEntry[] = [
+    userEntry("e0", "Implement self-compaction"),
+    assistantEntry("e1", [
+      { type: "text", text: "Done implementing core modules." },
+      { type: "toolCall", id: "c1", name: "write", arguments: { path: "src/ledger.ts" } },
+    ]),
+  ];
+
+  // Manual /compact without compact_context queued must defer to Pi's default summarizer
+  const beforeCompact = handlers.get("session_before_compact")![0];
+  const fallbackResult = beforeCompact({
+    branchEntries,
+    preparation: { tokensBefore: 50_000, fileOps: { read: new Set(), written: new Set(), edited: new Set() } },
+  });
+  assert.equal(fallbackResult, undefined);
+
+  // Model calls compact_context
+  const compactTool = tools.get("compact_context");
+  const toolRes = await compactTool.execute(
+    "tc-1",
+    { handoff: "## Goal\nShip pi-self-compact.\n\n## Next Steps\n1. Push repo.", keep_tail_chars: 10_000 },
+    undefined,
+    undefined,
+    {},
+  );
+  assert.match(toolRes.content[0].text, /Compaction queued/);
+
+  // agent_end triggers ctx.compact(), which invokes session_before_compact and then onComplete
+  let committedCompaction: any = null;
+  const fakeCtx = {
+    hasUI: false,
+    sessionManager: {
+      getBranch: () => branchEntries,
+    },
+    compact(opts: { onComplete?: () => void; onError?: (err: Error) => void }) {
+      committedCompaction = beforeCompact({
+        branchEntries,
+        preparation: { tokensBefore: 95_000, fileOps: { read: new Set(), written: new Set(), edited: new Set() } },
+      });
+      // Simulate Pi appending the compaction entry to the branch
+      branchEntries.push({
+        type: "compaction",
+        id: "cmp-1",
+        parentId: "e1",
+        timestamp: "2026-12-20T00:00:10.000Z",
+        summary: committedCompaction.compaction.summary,
+        firstKeptEntryId: committedCompaction.compaction.firstKeptEntryId,
+        tokensBefore: 95_000,
+        details: committedCompaction.compaction.details,
+      } as unknown as SessionEntry);
+      opts.onComplete?.();
+    },
+  };
+
+  handlers.get("agent_end")![0]({}, fakeCtx);
+
+  assert.ok(committedCompaction?.compaction);
+  assert.equal(committedCompaction.compaction.firstKeptEntryId, "");
+  assert.match(committedCompaction.compaction.summary, /Ship pi-self-compact/);
+  assert.match(committedCompaction.compaction.summary, /## \[Files And Changes\]/);
+  assert.match(committedCompaction.compaction.summary, /## Recent Turns \(last 1 complete turn\)/);
+
+  // Lazy recall is now activated after the first compaction
+  assert.equal(activeTools.includes("recall"), true);
+
+  // Invisible auto-continue message was queued
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].msg.customType, "self-compact-continue");
+  assert.equal(sentMessages[0].msg.display, false);
+  assert.equal(sentMessages[0].opts.triggerTurn, true);
+});
