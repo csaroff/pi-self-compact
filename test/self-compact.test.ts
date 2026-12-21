@@ -291,3 +291,54 @@ test("end-to-end extension flow: compact_context -> agent_end -> session_before_
   assert.equal(sentMessages[0].msg.display, false);
   assert.equal(sentMessages[0].opts.triggerTurn, true);
 });
+
+test("registered tool schemas conform to JSON Schema draft 2020-12 (Anthropic Claude API)", () => {
+  // After compact_context runs, recall is lazily activated and sent to the model.
+  // Claude rejects draft-07 tuple syntax (array-valued `items` + `additionalItems`)
+  // with HTTP 400 ("JSON schema is invalid. It must match JSON Schema draft 2020-12").
+  const tools = new Map<string, any>();
+  const fakePi = {
+    on() {},
+    registerTool(def: any) {
+      tools.set(def.name, def);
+    },
+    getActiveTools: () => [],
+    setActiveTools() {},
+    sendMessage() {},
+  };
+
+  selfCompactExtension(fakePi as any);
+
+  const assertDraft202012 = (node: unknown, path: string): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach((child, i) => assertDraft202012(child, `${path}[${i}]`));
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    assert.equal(
+      Array.isArray(obj.items),
+      false,
+      `${path}.items must be a schema object (not a draft-07 tuple array)`,
+    );
+    assert.equal(
+      "additionalItems" in obj,
+      false,
+      `${path}.additionalItems was removed in JSON Schema draft 2020-12`,
+    );
+    for (const [key, value] of Object.entries(obj)) {
+      assertDraft202012(value, `${path}.${key}`);
+    }
+  };
+
+  for (const [name, tool] of tools) {
+    assertDraft202012(tool.parameters, `${name}.parameters`);
+  }
+
+  // recall.range must still express a 2-element integer range [from, to]
+  const rangeSchema = tools.get("recall").parameters.properties.range;
+  assert.equal(rangeSchema.type, "array");
+  assert.equal(rangeSchema.minItems, 2);
+  assert.equal(rangeSchema.maxItems, 2);
+  assert.deepEqual(rangeSchema.items, { type: "integer", minimum: 0 });
+});
