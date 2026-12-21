@@ -9,7 +9,7 @@ const SNIPPET_RADIUS = 160;
 
 export interface RecallParams {
   query?: string;
-  range?: [number, number];
+  range?: number[];
   expand?: number[];
   page?: number;
 }

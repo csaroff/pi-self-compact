@@ -163,7 +163,9 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
         }),
       ),
       range: Type.Optional(
-        Type.Tuple([Type.Integer({ minimum: 0 }), Type.Integer({ minimum: 0 })], {
+        Type.Array(Type.Integer({ minimum: 0 }), {
+          minItems: 2,
+          maxItems: 2,
           description: "[from, to] inclusive entry indices to list in order.",
         }),
       ),
