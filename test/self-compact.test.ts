@@ -109,49 +109,115 @@ test("deterministic ledger extracts files (including codemode), commits, and use
   assert.match(formatted, /- `9ab12cd`: fix: refresh token/);
 });
 
-test("compact tail keeps only complete turns within budget, strips thinking, collapses skills, and tags (#N) breadcrumbs", () => {
+test("compact tail reads like a collapsed transcript: prose stays, tool calls become one line", () => {
   const entries: SessionEntry[] = [
-    userEntry("e0", "First old turn that should be dropped when budget is tight"),
-    assistantEntry("e1", [
-      { type: "thinking", thinking: "secret chain of thought that must be stripped" },
-      { type: "text", text: "Handled first turn." },
-    ]),
-    userEntry(
-      "e2",
-      'Second turn with <skill name="slack">huge skill body</skill> attached',
-    ),
-    assistantEntry("e3", [
-      { type: "thinking", thinking: "more private thinking" },
-      { type: "text", text: "Updating auth and running tests." },
+    userEntry("e0", "Old request"),
+    assistantEntry("e1", [{ type: "text", text: "Early finding. ".repeat(40) }]),
+    assistantEntry("e2", [{ type: "text", text: "Want me to fix the auth bug?" }]),
+    userEntry("e3", 'yes <skill name="slack">huge skill body</skill>'),
+    assistantEntry("e4", [
+      { type: "thinking", thinking: "private thinking" },
+      { type: "text", text: "Updating auth first." },
       { type: "toolCall", id: "c1", name: "edit", arguments: { path: "src/auth.ts" } },
-      {
-        type: "toolCall",
-        id: "c2",
-        name: "codemode",
-        arguments: { code: "// goal: run targeted checks\nreturn 1;" },
-      },
-      // compact_context itself should not be echoed as a breadcrumb
+    ]),
+    toolResultEntry("e5", "edit", "raw tool output"),
+    assistantEntry("e6", [
+      { type: "toolCall", id: "c2", name: "bash", arguments: { command: "npm test" } },
+    ]),
+    toolResultEntry("e7", "bash", "raw tool output"),
+    assistantEntry("e8", [
+      { type: "text", text: "Fixed, tests pass." },
       { type: "toolCall", id: "c3", name: "compact_context", arguments: { handoff: "..." } },
     ]),
-    toolResultEntry("e4", "edit", "huge raw tool output omitted from tail"),
   ];
 
-  // Budget large enough for turn 2, too small for both turns
-  const tight = buildCompactTail(entries, 240);
-  assert.equal(tight.keptTurns, 1);
-  assert.match(tight.text, /last 1 complete turn/);
-  assert.doesNotMatch(tight.text, /First old turn/);
-  assert.doesNotMatch(tight.text, /private thinking/);
-  assert.doesNotMatch(tight.text, /huge skill body/);
-  assert.doesNotMatch(tight.text, /compact_context/);
-  assert.match(tight.text, /\[skill: slack\]/);
-  assert.match(tight.text, /\* edit "src\/auth\.ts" \(#3\)/);
-  assert.match(tight.text, /\* codemode "goal: run targeted checks" \(#3\)/);
+  // The older turn doesn't fit, but "yes" means nothing without the question it
+  // answers, so the tail opens with the assistant message before the user's.
+  // The (#N) range lets recall look up the calls behind the summary line.
+  const tail = buildCompactTail(entries, 400);
+  assert.equal(tail.keptTurns, 1);
+  assert.equal(
+    tail.text,
+    [
+      "## Recent Turns (last 1)",
+      "[assistant] (#2)\nWant me to fix the auth bug?",
+      "[user] (#3)\nyes [skill: slack]",
+      "[assistant] (#4)\nUpdating auth first.",
+      "▶ 2 tools (#4-#7)",
+      "[assistant] (#8)\nFixed, tests pass.",
+    ].join("\n\n"),
+  );
 
-  // keepTailChars = 0 drops the tail cleanly
-  const dropped = buildCompactTail(entries, 0);
-  assert.equal(dropped.keptTurns, 0);
-  assert.equal(dropped.text, "");
+  // With room for both turns, the opening message is not repeated.
+  const both = buildCompactTail(entries, 32_000);
+  assert.equal(both.keptTurns, 2);
+  assert.equal(both.text.split("Want me to fix").length, 2);
+
+  assert.deepEqual(buildCompactTail(entries, 0), { text: "", keptTurns: 0 });
+});
+
+test("a long unattended turn is never dropped, even when it exceeds the budget or spans a compaction", () => {
+  const steps = (from: number, count: number) =>
+    Array.from({ length: count }, (_, i) =>
+      assistantEntry(`s${from + i}`, [{ type: "text", text: `Step ${from + i}. ${"x".repeat(80)}` }]),
+    );
+  const overnight: SessionEntry[] = [
+    assistantEntry("e0", [{ type: "text", text: "Should I keep going overnight?" }]),
+    userEntry("e1", "Yes, until you hit a real blocker"),
+    ...steps(1, 5),
+    // The model compacted itself mid-turn, so no user message follows this.
+    { type: "compaction", id: "cmp", summary: "..." } as unknown as SessionEntry,
+    ...steps(6, 5),
+  ];
+
+  // About 1.2k characters: over the 500 budget, but within the 4x allowed for one turn.
+  const whole = buildCompactTail(overnight, 500);
+  assert.match(whole.text, /keep going overnight\?[\s\S]*real blocker[\s\S]*Step 1\.[\s\S]*Step 10\./);
+
+  // Beyond 4x, the middle goes: the request and the newest progress matter most.
+  const cut = buildCompactTail(overnight, 150);
+  assert.equal(cut.keptTurns, 1);
+  assert.match(cut.text, /keep going overnight\?[\s\S]*real blocker[\s\S]*omitted[\s\S]*Step 10\./);
+  assert.doesNotMatch(cut.text, /Step 1\./);
+  assert.ok(cut.text.length <= 4 * 150);
+
+  // Even one enormous message leaves its ending, where the conclusion usually is.
+  const huge = buildCompactTail(
+    [userEntry("e0", "Report"), assistantEntry("e1", [{ type: "text", text: `${"y".repeat(9_000)} Conclusion.` }])],
+    500,
+  );
+  assert.match(huge.text, /Report[\s\S]*Conclusion\.$/);
+  assert.ok(huge.text.length <= 4 * 500);
+});
+
+test("ledger finds quiet commits that are printed by git log", () => {
+  const bash = (id: string, command: string, output: string): SessionEntry[] => {
+    const result = toolResultEntry(id, "bash", output);
+    return [
+      assistantEntry(`${id}-call`, [{ type: "toolCall", id: `call-${id}`, name: "bash", arguments: { command } }]),
+      result,
+    ];
+  };
+  const ledger = extractLedger([
+    // Quiet commits skip git's usual "[main b2793e9] subject" line. The log also
+    // lists an older commit, which this command did not make.
+    ...bash(
+      "r1",
+      'git commit -qm "feat: pipe the oil block" -m "Details" && git log --oneline -2',
+      "b2793e9 feat: pipe the oil block\n8318e17 test: older commit",
+    ),
+    ...bash(
+      "r2",
+      "git commit -qF - <<'E' && git log --format='%H %s' -1\nfix: share chests\n\nWhy.\nE",
+      "b53803c0123456789012345678901234567890ab fix: share chests",
+    ),
+    // Browsing history is not committing.
+    ...bash("r3", "git log --oneline -1", "02ab0b9 feat: someone else's work"),
+  ]);
+  assert.deepEqual(ledger.commits, [
+    { hash: "b2793e9", subject: "feat: pipe the oil block" },
+    { hash: "b53803c", subject: "fix: share chests" },
+  ]);
 });
 
 test("recall supports query search, range listing, and exact #N expansion", () => {
@@ -280,7 +346,7 @@ test("end-to-end extension flow: compact_context -> agent_end -> session_before_
   assert.equal(committedCompaction.compaction.firstKeptEntryId, "");
   assert.match(committedCompaction.compaction.summary, /Ship pi-self-compact/);
   assert.match(committedCompaction.compaction.summary, /## \[Files And Changes\]/);
-  assert.match(committedCompaction.compaction.summary, /## Recent Turns \(last 1 complete turn\)/);
+  assert.match(committedCompaction.compaction.summary, /## Recent Turns \(last 1\)/);
 
   // Lazy recall is now activated after the first compaction
   assert.equal(activeTools.includes("recall"), true);
