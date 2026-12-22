@@ -343,7 +343,7 @@ test("registered tool schemas conform to JSON Schema draft 2020-12 (Anthropic Cl
   assert.deepEqual(rangeSchema.items, { type: "integer", minimum: 0 });
 });
 
-test("a 1M model is treated as a 500k model, so it compacts around 350k-435k", () => {
+test("models above 500k are treated as 500k models, so it compacts around 350k-435k", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   const sent: string[] = [];
   selfCompactExtension({
@@ -393,6 +393,11 @@ test("a 1M model is treated as a 500k model, so it compacts around 350k-435k", (
   const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
   handlers.get("before_agent_start")!(event, ctx);
   assert.match(event.systemPromptOptions.sections.self_compact ?? "", /~500k tokens/);
+
+  // The cap is about where compaction is useful, so it also covers windows between 500k and 1M.
+  ctx.model = { contextWindow: 922_000 };
+  handlers.get("model_select")!({}, ctx);
+  assert.equal(ctx.model.contextWindow, 500_000);
 
   // Smaller models keep their real limit.
   ctx.model = { contextWindow: 200_000 };
