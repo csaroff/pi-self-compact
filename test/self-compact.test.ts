@@ -109,85 +109,95 @@ test("deterministic ledger extracts files (including codemode), commits, and use
   assert.match(formatted, /- `9ab12cd`: fix: refresh token/);
 });
 
+/** Give an entry a start time and an end time, in seconds. Pi records both for each message. */
+function at(entry: SessionEntry, start: number, end = start): SessionEntry {
+  const timed = structuredClone(entry) as any;
+  timed.message.timestamp = start * 1000;
+  timed.timestamp = new Date(end * 1000).toISOString();
+  return timed;
+}
+
 test("compact tail reads like a collapsed transcript: prose stays, tool calls become one line", () => {
   const entries: SessionEntry[] = [
-    userEntry("e0", "Old request"),
-    assistantEntry("e1", [{ type: "text", text: "Early finding. ".repeat(40) }]),
-    assistantEntry("e2", [{ type: "text", text: "Want me to fix the auth bug?" }]),
-    userEntry("e3", 'yes <skill name="slack">huge skill body</skill>'),
-    assistantEntry("e4", [
-      { type: "thinking", thinking: "private thinking" },
-      { type: "text", text: "Updating auth first." },
-      { type: "toolCall", id: "c1", name: "edit", arguments: { path: "src/auth.ts" } },
-    ]),
-    toolResultEntry("e5", "edit", "raw tool output"),
-    assistantEntry("e6", [
-      { type: "toolCall", id: "c2", name: "bash", arguments: { command: "npm test" } },
-    ]),
-    toolResultEntry("e7", "bash", "raw tool output"),
-    assistantEntry("e8", [
-      { type: "text", text: "Fixed, tests pass." },
-      { type: "toolCall", id: "c3", name: "compact_context", arguments: { handoff: "..." } },
-    ]),
+    at(userEntry("e0", "Old request"), 0),
+    at(assistantEntry("e1", [{ type: "text", text: "Want me to fix the auth bug?" }]), 1, 5),
+    at(userEntry("e2", 'yes <skill name="slack">huge skill body</skill>'), 1000),
+    at(
+      assistantEntry("e3", [
+        { type: "thinking", thinking: "private thinking" },
+        { type: "text", text: "Updating auth first." },
+        { type: "toolCall", id: "c1", name: "edit", arguments: { path: "src/auth.ts" } },
+      ]),
+      1000,
+      1010,
+    ),
+    at(toolResultEntry("e4", "edit", "raw tool output"), 1011),
+    at(
+      assistantEntry("e5", [{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "npm test" } }]),
+      1011,
+      1015,
+    ),
+    at(toolResultEntry("e6", "bash", "raw tool output"), 1072),
+    at(
+      assistantEntry("e7", [
+        { type: "text", text: "Fixed, tests pass." },
+        { type: "toolCall", id: "c3", name: "compact_context", arguments: { handoff: "..." } },
+      ]),
+      1072,
+      1080,
+    ),
   ];
 
-  // The older turn doesn't fit, but "yes" means nothing without the question it
-  // answers, so the tail opens with the assistant message before the user's.
-  // The (#N) range lets recall look up the calls behind the summary line.
-  const tail = buildCompactTail(entries, 400);
+  // "yes" means nothing without the question it answers, so the tail opens with the
+  // assistant message before it. Speakers are labelled only when they change, and
+  // time runs from the first request to the last result, not while waiting for the user.
+  const tail = buildCompactTail(entries);
   assert.equal(tail.keptTurns, 1);
   assert.equal(
     tail.text,
     [
       "## Recent Turns (last 1)",
-      "[assistant] (#2)\nWant me to fix the auth bug?",
-      "[user] (#3)\nyes [skill: slack]",
-      "[assistant] (#4)\nUpdating auth first.",
-      "▶ 2 tools (#4-#7)",
-      "[assistant] (#8)\nFixed, tests pass.",
+      "[assistant]\nWant me to fix the auth bug?",
+      "[user]\nyes [skill: slack]",
+      "[assistant]\nUpdating auth first.",
+      "▶ 2 tools · 1m 12s",
+      "Fixed, tests pass.",
     ].join("\n\n"),
   );
 
-  // With room for both turns, the opening message is not repeated.
-  const both = buildCompactTail(entries, 32_000);
+  // Asking for more turns than exist keeps them all, without repeating the question.
+  const both = buildCompactTail(entries, 4);
   assert.equal(both.keptTurns, 2);
   assert.equal(both.text.split("Want me to fix").length, 2);
 
   assert.deepEqual(buildCompactTail(entries, 0), { text: "", keptTurns: 0 });
 });
 
-test("a long unattended turn is never dropped, even when it exceeds the budget or spans a compaction", () => {
-  const steps = (from: number, count: number) =>
-    Array.from({ length: count }, (_, i) =>
-      assistantEntry(`s${from + i}`, [{ type: "text", text: `Step ${from + i}. ${"x".repeat(80)}` }]),
-    );
-  const overnight: SessionEntry[] = [
-    assistantEntry("e0", [{ type: "text", text: "Should I keep going overnight?" }]),
-    userEntry("e1", "Yes, until you hit a real blocker"),
-    ...steps(1, 5),
+test("tail keeps the requested turns up to 64k characters, or the newest alone up to 128k", () => {
+  const turn = (name: string, chars: number): SessionEntry[] => [
+    userEntry(`${name}-u`, `Request ${name}`),
+    assistantEntry(`${name}-a`, [{ type: "text", text: `Reply ${name} ${"x".repeat(chars)}` }]),
+  ];
+  const kept = (turns: number, ...entries: SessionEntry[][]) => buildCompactTail(entries.flat(), turns).keptTurns;
+
+  assert.equal(kept(4, turn("a", 1_000), turn("b", 1_000), turn("c", 1_000)), 3);
+  // Only the newest two fit: the reply that opens the tail counts toward the limit too.
+  assert.equal(kept(4, turn("a", 20_000), turn("b", 20_000), turn("c", 20_000), turn("d", 20_000)), 2);
+  // Not even one fits in 64k, so the newest gets the larger limit to itself.
+  assert.equal(kept(4, turn("a", 1_000), turn("b", 100_000)), 1);
+  // Past 128k the tail is dropped, leaving the handoff to stand alone.
+  assert.deepEqual(buildCompactTail(turn("a", 130_000), 1), { text: "", keptTurns: 0 });
+});
+
+test("a turn continues across an earlier compaction, so unattended work keeps its request", () => {
+  const tail = buildCompactTail([
+    userEntry("e0", "Keep going until you hit a real blocker"),
+    assistantEntry("e1", [{ type: "text", text: "Step 1 done." }]),
     // The model compacted itself mid-turn, so no user message follows this.
     { type: "compaction", id: "cmp", summary: "..." } as unknown as SessionEntry,
-    ...steps(6, 5),
-  ];
-
-  // About 1.2k characters: over the 500 budget, but within the 4x allowed for one turn.
-  const whole = buildCompactTail(overnight, 500);
-  assert.match(whole.text, /keep going overnight\?[\s\S]*real blocker[\s\S]*Step 1\.[\s\S]*Step 10\./);
-
-  // Beyond 4x, the middle goes: the request and the newest progress matter most.
-  const cut = buildCompactTail(overnight, 150);
-  assert.equal(cut.keptTurns, 1);
-  assert.match(cut.text, /keep going overnight\?[\s\S]*real blocker[\s\S]*omitted[\s\S]*Step 10\./);
-  assert.doesNotMatch(cut.text, /Step 1\./);
-  assert.ok(cut.text.length <= 4 * 150);
-
-  // Even one enormous message leaves its ending, where the conclusion usually is.
-  const huge = buildCompactTail(
-    [userEntry("e0", "Report"), assistantEntry("e1", [{ type: "text", text: `${"y".repeat(9_000)} Conclusion.` }])],
-    500,
-  );
-  assert.match(huge.text, /Report[\s\S]*Conclusion\.$/);
-  assert.ok(huge.text.length <= 4 * 500);
+    assistantEntry("e2", [{ type: "text", text: "Step 2 done." }]),
+  ]);
+  assert.match(tail.text, /real blocker[\s\S]*Step 1 done\.[\s\S]*Step 2 done\./);
 });
 
 test("ledger finds quiet commits that are printed by git log", () => {
@@ -306,7 +316,7 @@ test("end-to-end extension flow: compact_context -> agent_end -> session_before_
   const compactTool = tools.get("compact_context");
   const toolRes = await compactTool.execute(
     "tc-1",
-    { handoff: "## Goal\nShip pi-self-compact.\n\n## Next Steps\n1. Push repo.", keep_tail_chars: 10_000 },
+    { handoff: "## Goal\nShip pi-self-compact.\n\n## Next Steps\n1. Push repo.", keep_tail_turns: 2 },
     undefined,
     undefined,
     {},
