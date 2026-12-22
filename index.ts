@@ -3,11 +3,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { extractLedger, formatLedger, type SelfCompactDetails } from "./src/ledger.ts";
 import { buildSystemPromptSection, NudgeTracker } from "./src/nudges.ts";
 import { runRecall } from "./src/recall.ts";
-import { buildCompactTail, DEFAULT_KEEP_TAIL_TURNS } from "./src/tail.ts";
+import { buildCompactTail } from "./src/tail.ts";
 
 interface PendingHandoff {
   handoff: string;
-  keepTailTurns: number;
+  keepTailTurns: number | null;
   continueAfter: boolean;
 }
 
@@ -96,10 +96,9 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
           "File lists, commits, user messages, and Recent Turns are appended automatically.",
       }),
       keep_tail_turns: Type.Optional(
-        Type.Integer({
-          minimum: 0,
+        Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
           description:
-            `How many recent turns to append after the handoff (default: ${DEFAULT_KEEP_TAIL_TURNS}, 0 for none). ` +
+            "How many recent turns to append after the handoff. Default null keeps as many as fit a moderate size; 0 keeps none. " +
             "A turn is a user message and everything after it; only user/assistant text is kept, with tool calls reduced to a count. " +
             "Turns that don't fit the size limit are dropped, oldest first.",
         }),
@@ -123,7 +122,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
 
       pendingHandoff = {
         handoff,
-        keepTailTurns: params.keep_tail_turns ?? DEFAULT_KEEP_TAIL_TURNS,
+        keepTailTurns: params.keep_tail_turns ?? null,
         continueAfter: params.continue ?? true,
       };
 

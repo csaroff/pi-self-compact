@@ -18,7 +18,7 @@ export interface SelfCompactDetails {
   version: 1;
   ledger: LedgerData;
   keptTurns: number;
-  keepTailTurns: number;
+  keepTailTurns: number | null;
 }
 
 const MAX_COMMITS = 8;
