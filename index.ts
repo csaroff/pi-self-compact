@@ -4,6 +4,7 @@ import { extractLedger, formatLedger, type SelfCompactDetails } from "./src/ledg
 import { buildSystemPromptSection, NudgeTracker } from "./src/nudges.ts";
 import { runRecall } from "./src/recall.ts";
 import { buildCompactTail, DEFAULT_KEEP_TAIL_CHARS } from "./src/tail.ts";
+import { capContextWindow } from "./src/window.ts";
 
 interface PendingHandoff {
   handoff: string;
@@ -35,6 +36,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
 
   // Inject cache-stable compaction contract into the system prompt
   pi.on("before_agent_start", (event, ctx) => {
+    capContextWindow(ctx.model);
     event.systemPromptOptions.sections.self_compact = buildSystemPromptSection(
       ctx.model?.contextWindow,
     );
@@ -42,6 +44,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
 
   // Reset watermarks and sync lazy recall visibility on session lifecycle changes
   pi.on("session_start", (_event, ctx) => {
+    capContextWindow(ctx.model);
     nudges.reset();
     pendingHandoff = null;
     syncRecallVisibility(ctx);
@@ -58,8 +61,11 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
     syncRecallVisibility(ctx);
   });
 
+  pi.on("model_select", (_event, ctx) => capContextWindow(ctx.model));
+
   // One-shot steering nudges at 70% and 87% context usage
   pi.on("turn_end", (_event, ctx) => {
+    capContextWindow(ctx.model);
     if (pendingHandoff || compacting) return;
     const usage = ctx.getContextUsage();
     const nudge = nudges.check(usage?.percent);
