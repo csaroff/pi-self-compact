@@ -100,8 +100,8 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
           minimum: 0,
           description:
             `Character budget for a compact verbatim tail appended after the handoff (default: ${DEFAULT_KEEP_TAIL_CHARS}). ` +
-            "Retains the last N complete turns (user/assistant text + 1-line tool breadcrumbs with (#N) refs, no raw tool outputs or thinking) " +
-            "that fit entirely within this budget. Set to 0 to drop the tail completely.",
+            "Keeps recent user/assistant text, with tool calls reduced to a count and (#N) refs. " +
+            "The newest turn is always kept, up to 4x this budget. Set to 0 to drop the tail completely.",
         }),
       ),
       continue: Type.Optional(
@@ -153,7 +153,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
       "Pick one per call:\n" +
       "- query: keyword or regex search (5 results/page)\n" +
       "- range: [from, to] entry indices in order (20/page)\n" +
-      "- expand: [N, ...] full text of specific #N entries from breadcrumbs (capped at 50 KB)",
+      "- expand: [N, ...] full text of specific #N entries from the recent turns (capped at 50 KB)",
     promptSnippet:
       "Recall compacted session entries by query, range:[from,to], or expand:[N] when missing from handoff and not on disk.",
     parameters: Type.Object({

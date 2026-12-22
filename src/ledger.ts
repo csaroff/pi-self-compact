@@ -26,6 +26,8 @@ const MAX_USER_MESSAGES = 15;
 const MAX_USER_LINE_CHARS = 200;
 
 const COMMIT_RE = /^\[[^\]]+\s+([0-9a-f]{7,12})\]\s+(.+)$/gm;
+const GIT_COMMIT_RE = /\bgit\b[^\n;&|]*\bcommit\b/;
+const LOG_LINE_RE = /^([0-9a-f]{7,40}) (?:\([^)]*\) )?(.+)$/gm;
 const XML_NOISE_RE = /<(system-reminder|ide_opened_file|command-message|context-window-usage)[^>]*>[\s\S]*?<\/\1>/g;
 
 export function extractTextContent(content: unknown): string {
@@ -76,6 +78,18 @@ function extractCodemodeFileOps(
     else if (tool === "edit") modified.add(filePath);
     else if (tool === "read") read.add(filePath);
   }
+}
+
+/**
+ * Find commits made by a bash call, from git's own message or a following `git log`.
+ * A log line only counts if its subject was in the command, since logs list older commits too.
+ */
+function findCommits(command: string, output: string): CommitRecord[] {
+  const found = [...output.matchAll(COMMIT_RE)];
+  if (GIT_COMMIT_RE.test(command)) {
+    found.push(...[...output.matchAll(LOG_LINE_RE)].filter(([, , subject]) => command.includes(subject.trim())));
+  }
+  return found.map(([, hash, subject]) => ({ hash: hash.slice(0, 7), subject: subject.trim() }));
 }
 
 function cleanUserLine(raw: string): string {
@@ -130,7 +144,8 @@ export function extractLedger(
   const modified = new Set<string>(prev?.modifiedFiles ?? []);
   const read = new Set<string>(prev?.readFiles ?? []);
   const commits: CommitRecord[] = [...(prev?.commits ?? [])];
-  const seenCommitHashes = new Set<string>(commits.map((c) => c.hash));
+  const seenCommitHashes = new Set<string>(commits.map((c) => c.hash.slice(0, 7)));
+  const bashCommands = new Map<string, string>();
   const userMessages: string[] = [...(prev?.userMessages ?? [])];
 
   if (extraFileOps) {
@@ -178,6 +193,8 @@ export function extractLedger(
           modified.add(filePath);
         } else if (name === "read" && filePath) {
           read.add(filePath);
+        } else if (name === "bash" && typeof args.command === "string") {
+          bashCommands.set(part.id, args.command);
         } else if (name === "codemode" && typeof args.code === "string") {
           extractCodemodeFileOps(args.code, created, modified, read);
         }
@@ -187,14 +204,10 @@ export function extractLedger(
 
     if (msg.role === "toolResult" && msg.toolName === "bash") {
       const text = extractTextContent(msg.content);
-      COMMIT_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = COMMIT_RE.exec(text)) !== null) {
-        const [, hash, subject] = match;
-        if (!seenCommitHashes.has(hash)) {
-          seenCommitHashes.add(hash);
-          commits.push({ hash, subject: subject.trim() });
-        }
+      for (const commit of findCommits(bashCommands.get(msg.toolCallId) ?? "", text)) {
+        if (seenCommitHashes.has(commit.hash)) continue;
+        seenCommitHashes.add(commit.hash);
+        commits.push(commit);
       }
     }
   }
