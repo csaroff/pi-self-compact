@@ -342,3 +342,60 @@ test("registered tool schemas conform to JSON Schema draft 2020-12 (Anthropic Cl
   assert.equal(rangeSchema.maxItems, 2);
   assert.deepEqual(rangeSchema.items, { type: "integer", minimum: 0 });
 });
+
+test("a 1M model is treated as a 500k model, so it compacts around 350k-435k", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  const sent: string[] = [];
+  selfCompactExtension({
+    on: (event: string, fn: (...args: any[]) => any) => handlers.set(event, fn),
+    registerTool() {},
+    getActiveTools: () => [],
+    setActiveTools() {},
+    sendMessage: (msg: any) => sent.push(msg.content),
+  } as any);
+
+  // Pi derives the footer, usage percentage, and auto-compaction threshold from
+  // the live model, so the fake context computes usage from it the same way.
+  let tokens = 0;
+  const ctx = {
+    model: { contextWindow: 1_000_000 },
+    sessionManager: { getBranch: () => [] },
+    getContextUsage: () => ({
+      tokens,
+      contextWindow: ctx.model.contextWindow,
+      percent: (tokens / ctx.model.contextWindow) * 100,
+    }),
+  };
+  const useTokens = (count: number) => {
+    tokens = count;
+    handlers.get("turn_end")!({}, ctx);
+  };
+
+  // Resuming a session does not fire model_select, so the cap must already apply here.
+  handlers.get("session_start")!({}, ctx);
+  assert.equal(ctx.model.contextWindow, 500_000);
+
+  useTokens(340_000);
+  assert.equal(sent.length, 0);
+  useTokens(350_000);
+  assert.match(sent[0] ?? "", /~70%/);
+  useTokens(435_000);
+  assert.match(sent[1] ?? "", /~87%/);
+
+  // Switching models mid-session caps the new one too.
+  ctx.model = { contextWindow: 1_048_576 };
+  handlers.get("model_select")!({}, ctx);
+  assert.equal(ctx.model.contextWindow, 500_000);
+
+  // A catalog refresh can swap in an uncapped copy without any event. The next
+  // prompt restores the cap before telling the model what its window is.
+  ctx.model = { contextWindow: 1_000_000 };
+  const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+  handlers.get("before_agent_start")!(event, ctx);
+  assert.match(event.systemPromptOptions.sections.self_compact ?? "", /~500k tokens/);
+
+  // Smaller models keep their real limit.
+  ctx.model = { contextWindow: 200_000 };
+  handlers.get("model_select")!({}, ctx);
+  assert.equal(ctx.model.contextWindow, 200_000);
+});
