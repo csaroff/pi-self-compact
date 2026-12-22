@@ -208,16 +208,23 @@ test("a turn continues across an earlier compaction, so unattended work keeps it
 test("tail keeps the start of a background job's output, not just its command", () => {
   // Subagents report back through these notices and lead with their conclusion, but
   // the command that launched them comes first and can be long.
-  const tail = buildCompactTail([
+  const entries = [
     userEntry("e0", "Ask a subagent whether trains work"),
     customEntry(
       "e1",
       "bash-background",
-      `Background bg-1 exited with code 0 after 60s: pi -p "${"brief ".repeat(50)}"\n\n**Bottom line:** yes.\n\n${"detail ".repeat(500)}`,
+      `Background bg-1 exited with code 0 after 60s: pi -p "${"brief ".repeat(50)}"\n\n**Bottom line:** yes.\n\n${"detail ".repeat(500)}Caveat: one run.`,
     ),
-  ]);
+    customEntry("e2", "bash-background", "Background bg-2 exited with code 0 after 1s: true\n\nok"),
+  ];
+  const tail = buildCompactTail(entries);
   assert.match(tail.text, /\[bash-background\]\nBackground bg-1 exited with code 0[^\n]*…\n\*\*Bottom line:\*\* yes\./);
   assert.ok(tail.text.length < 1_000);
+
+  // The rest stays reachable: the reference in the tail works as a recall call.
+  const refs = [...tail.text.matchAll(/recall expand:\[(\d+)\]/g)];
+  assert.equal(refs.length, 1); // the short notice is complete, so it needs none
+  assert.match(runRecall(entries, { expand: [Number(refs[0][1])] }), /Caveat: one run\./);
 });
 
 test("ledger finds quiet commits that are printed by git log", () => {
