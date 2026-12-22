@@ -3,11 +3,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { extractLedger, formatLedger, type SelfCompactDetails } from "./src/ledger.ts";
 import { buildSystemPromptSection, NudgeTracker } from "./src/nudges.ts";
 import { runRecall } from "./src/recall.ts";
-import { buildCompactTail, DEFAULT_KEEP_TAIL_CHARS } from "./src/tail.ts";
+import { buildCompactTail, DEFAULT_KEEP_TAIL_TURNS } from "./src/tail.ts";
 
 interface PendingHandoff {
   handoff: string;
-  keepTailChars: number;
+  keepTailTurns: number;
   continueAfter: boolean;
 }
 
@@ -95,13 +95,13 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
           "Dead Ends / Failed Attempts, Current State, and Concrete Next Steps. " +
           "File lists, commits, user messages, and Recent Turns are appended automatically.",
       }),
-      keep_tail_chars: Type.Optional(
+      keep_tail_turns: Type.Optional(
         Type.Integer({
           minimum: 0,
           description:
-            `Character budget for a compact verbatim tail appended after the handoff (default: ${DEFAULT_KEEP_TAIL_CHARS}). ` +
-            "Keeps recent user/assistant text, with tool calls reduced to a count and (#N) refs. " +
-            "The newest turn is always kept, up to 4x this budget. Set to 0 to drop the tail completely.",
+            `How many recent turns to append after the handoff (default: ${DEFAULT_KEEP_TAIL_TURNS}, 0 for none). ` +
+            "A turn is a user message and everything after it; only user/assistant text is kept, with tool calls reduced to a count. " +
+            "Turns that don't fit the size limit are dropped, oldest first.",
         }),
       ),
       continue: Type.Optional(
@@ -123,7 +123,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
 
       pendingHandoff = {
         handoff,
-        keepTailChars: params.keep_tail_chars ?? DEFAULT_KEEP_TAIL_CHARS,
+        keepTailTurns: params.keep_tail_turns ?? DEFAULT_KEEP_TAIL_TURNS,
         continueAfter: params.continue ?? true,
       };
 
@@ -135,7 +135,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
           },
         ],
         details: {
-          keepTailChars: pendingHandoff.keepTailChars,
+          keepTailTurns: pendingHandoff.keepTailTurns,
           continueAfter: pendingHandoff.continueAfter,
         },
       };
@@ -153,7 +153,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
       "Pick one per call:\n" +
       "- query: keyword or regex search (5 results/page)\n" +
       "- range: [from, to] entry indices in order (20/page)\n" +
-      "- expand: [N, ...] full text of specific #N entries from the recent turns (capped at 50 KB)",
+      "- expand: [N, ...] full text of specific #N entries found by query or range (capped at 50 KB)",
     promptSnippet:
       "Recall compacted session entries by query, range:[from,to], or expand:[N] when missing from handoff and not on disk.",
     parameters: Type.Object({
@@ -247,12 +247,12 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
   pi.on("session_before_compact", (event) => {
     if (!pendingHandoff) return undefined;
 
-    const { handoff, keepTailChars } = pendingHandoff;
+    const { handoff, keepTailTurns } = pendingHandoff;
     const ledger = extractLedger(event.branchEntries, event.preparation.fileOps);
     const ledgerText = formatLedger(ledger);
     const { text: tailText, keptTurns } = buildCompactTail(
       event.branchEntries,
-      keepTailChars,
+      keepTailTurns,
     );
 
     const summary = [handoff, ledgerText, tailText].filter(Boolean).join("\n\n");
@@ -260,7 +260,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
       version: 1,
       ledger,
       keptTurns,
-      keepTailChars,
+      keepTailTurns,
     };
 
     return {
