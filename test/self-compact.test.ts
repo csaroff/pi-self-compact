@@ -151,7 +151,7 @@ test("compact tail reads like a collapsed transcript: prose stays, tool calls be
   // "yes" means nothing without the question it answers, so the tail opens with the
   // assistant message before it. Speakers are labelled only when they change, and
   // time runs from the first request to the last result, not while waiting for the user.
-  const tail = buildCompactTail(entries);
+  const tail = buildCompactTail(entries, 1);
   assert.equal(tail.keptTurns, 1);
   assert.equal(
     tail.text,
@@ -173,20 +173,25 @@ test("compact tail reads like a collapsed transcript: prose stays, tool calls be
   assert.deepEqual(buildCompactTail(entries, 0), { text: "", keptTurns: 0 });
 });
 
-test("tail keeps the requested turns up to 64k characters, or the newest alone up to 128k", () => {
+test("tail keeps recent turns up to 32k characters by default, or the requested number up to 64k", () => {
   const turn = (name: string, chars: number): SessionEntry[] => [
     userEntry(`${name}-u`, `Request ${name}`),
     assistantEntry(`${name}-a`, [{ type: "text", text: `Reply ${name} ${"x".repeat(chars)}` }]),
   ];
-  const kept = (turns: number, ...entries: SessionEntry[][]) => buildCompactTail(entries.flat(), turns).keptTurns;
+  const kept = (turns: number | null, ...entries: SessionEntry[][]) => buildCompactTail(entries.flat(), turns).keptTurns;
 
-  assert.equal(kept(4, turn("a", 1_000), turn("b", 1_000), turn("c", 1_000)), 3);
+  // Without a number, short turns are cheap to keep, so keep whatever fits in 32k.
+  assert.equal(kept(null, turn("a", 1_000), turn("b", 1_000), turn("c", 1_000)), 3);
+  assert.equal(kept(null, turn("a", 20_000), turn("b", 10_000), turn("c", 10_000)), 1);
+  // Asking for a number allows more room, but never adds turns beyond it.
+  assert.equal(kept(2, turn("a", 1_000), turn("b", 1_000), turn("c", 1_000)), 2);
   // Only the newest two fit: the reply that opens the tail counts toward the limit too.
   assert.equal(kept(4, turn("a", 20_000), turn("b", 20_000), turn("c", 20_000), turn("d", 20_000)), 2);
-  // Not even one fits in 64k, so the newest gets the larger limit to itself.
+  // If not even one fits, the newest gets a 128k limit to itself.
   assert.equal(kept(4, turn("a", 1_000), turn("b", 100_000)), 1);
+  assert.equal(kept(null, turn("a", 1_000), turn("b", 100_000)), 1);
   // Past 128k the tail is dropped, leaving the handoff to stand alone.
-  assert.deepEqual(buildCompactTail(turn("a", 130_000), 1), { text: "", keptTurns: 0 });
+  assert.deepEqual(buildCompactTail(turn("a", 130_000)), { text: "", keptTurns: 0 });
 });
 
 test("a turn continues across an earlier compaction, so unattended work keeps its request", () => {
@@ -198,6 +203,21 @@ test("a turn continues across an earlier compaction, so unattended work keeps it
     assistantEntry("e2", [{ type: "text", text: "Step 2 done." }]),
   ]);
   assert.match(tail.text, /real blocker[\s\S]*Step 1 done\.[\s\S]*Step 2 done\./);
+});
+
+test("tail keeps the start of a background job's output, not just its command", () => {
+  // Subagents report back through these notices and lead with their conclusion, but
+  // the command that launched them comes first and can be long.
+  const tail = buildCompactTail([
+    userEntry("e0", "Ask a subagent whether trains work"),
+    customEntry(
+      "e1",
+      "bash-background",
+      `Background bg-1 exited with code 0 after 60s: pi -p "${"brief ".repeat(50)}"\n\n**Bottom line:** yes.\n\n${"detail ".repeat(500)}`,
+    ),
+  ]);
+  assert.match(tail.text, /\[bash-background\]\nBackground bg-1 exited with code 0[^\n]*…\n\*\*Bottom line:\*\* yes\./);
+  assert.ok(tail.text.length < 1_000);
 });
 
 test("ledger finds quiet commits that are printed by git log", () => {
