@@ -29,11 +29,14 @@ function clipStart(text: string, max: number): string {
   return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}…`;
 }
 
-/** Clip an extension notice, such as a background job's command followed by its output. */
-function clipNotice(text: string): string {
+/**
+ * Clip an extension notice, such as a background job's command followed by its output.
+ * If its output was cut, say how to read the rest from the session with recall.
+ */
+function clipNotice(text: string, entryIndex: number): string {
   const [heading, ...rest] = text.split("\n\n");
   const body = rest.join("\n\n").trim();
-  const clippedBody = body.length <= MAX_NOTICE_CHARS ? body : `${body.slice(0, MAX_NOTICE_CHARS - 1)}…`;
+  const clippedBody = body.length <= MAX_NOTICE_CHARS ? body : `${body.slice(0, MAX_NOTICE_CHARS)}… [full: recall expand:[${entryIndex}]]`;
   return [clipStart(heading, MAX_LINE_CHARS), clippedBody].filter(Boolean).join("\n");
 }
 
@@ -62,11 +65,11 @@ function renderBlocks(entries: SessionEntry[]): Block[] {
     blocks.push({ speaker, text });
   };
 
-  entries.forEach((entry) => {
+  entries.forEach((entry, i) => {
     if (entry.type === "custom_message") {
       if (INTERNAL_CUSTOM_TYPES.has(entry.customType)) return;
       const text = cleanText(entry.content);
-      if (text) push(entry.customType, clipNotice(text));
+      if (text) push(entry.customType, clipNotice(text, i));
       return;
     }
     if (entry.type !== "message") return;
