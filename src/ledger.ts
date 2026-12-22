@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { isAbsolute, relative, resolve } from "node:path";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { INTERNAL_CUSTOM_TYPES } from "./nudges.ts";
 
@@ -9,7 +11,6 @@ export interface CommitRecord {
 export interface LedgerData {
   createdFiles: string[];
   modifiedFiles: string[];
-  readFiles: string[];
   commits: CommitRecord[];
   userMessages: string[];
 }
@@ -42,41 +43,28 @@ export function extractTextContent(content: unknown): string {
   return parts.join("\n");
 }
 
-function commonPathPrefix(paths: string[]): string {
-  if (paths.length < 2) return "";
-  const split = paths.map((p) => p.split("/"));
-  const first = split[0];
-  let prefixLen = 0;
-  for (let i = 0; i < first.length - 1; i++) {
-    if (split.every((parts) => parts[i] === first[i])) {
-      prefixLen = i + 1;
-    } else {
-      break;
-    }
-  }
-  if (prefixLen <= 1) return "";
-  return first.slice(0, prefixLen).join("/") + "/";
+function absolutePath(path: string, cwd: string): string {
+  return path.startsWith("~/") ? resolve(homedir(), path.slice(2)) : resolve(cwd, path);
 }
 
-function trimPaths(paths: string[], prefix: string): string[] {
-  if (!prefix) return paths;
-  return paths.map((p) => (p.startsWith(prefix) ? p.slice(prefix.length) : p));
+/** Show paths inside the working directory relative to it, and others in full. */
+function displayPath(path: string, cwd: string): string {
+  const fromCwd = relative(cwd, path);
+  return fromCwd.startsWith("..") || isAbsolute(fromCwd) ? path : fromCwd;
 }
 
 function extractCodemodeFileOps(
   code: string,
   created: Set<string>,
   modified: Set<string>,
-  read: Set<string>,
 ): void {
-  // Match tools.edit({ path: "..." }), tools.write({ path: "..." }), tools.read({ path: "..." })
-  const callRe = /tools\.(edit|write|read)\s*\(\s*\{[^}]*?\bpath\s*:\s*["'`]([^"'`]+)["'`]/g;
+  // Match tools.edit({ path: "..." }), tools.write({ path: "..." })
+  const callRe = /tools\.(edit|write)\s*\(\s*\{[^}]*?\bpath\s*:\s*["'`]([^"'`]+)["'`]/g;
   let match: RegExpExecArray | null;
   while ((match = callRe.exec(code)) !== null) {
     const [, tool, filePath] = match;
     if (tool === "write") created.add(filePath);
     else if (tool === "edit") modified.add(filePath);
-    else if (tool === "read") read.add(filePath);
   }
 }
 
@@ -110,16 +98,11 @@ function findPrevLedger(entries: SessionEntry[]): LedgerData | undefined {
         return details.ledger;
       }
       // Fall back to default pi compaction details if present
-      const defaultDetails = entry.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
-      if (defaultDetails && (Array.isArray(defaultDetails.readFiles) || Array.isArray(defaultDetails.modifiedFiles))) {
+      const defaultDetails = entry.details as { modifiedFiles?: unknown } | undefined;
+      if (Array.isArray(defaultDetails?.modifiedFiles)) {
         return {
           createdFiles: [],
-          modifiedFiles: Array.isArray(defaultDetails.modifiedFiles)
-            ? defaultDetails.modifiedFiles.filter((x): x is string => typeof x === "string")
-            : [],
-          readFiles: Array.isArray(defaultDetails.readFiles)
-            ? defaultDetails.readFiles.filter((x): x is string => typeof x === "string")
-            : [],
+          modifiedFiles: defaultDetails.modifiedFiles.filter((x): x is string => typeof x === "string"),
           commits: [],
           userMessages: [],
         };
@@ -136,13 +119,13 @@ function findPrevLedger(entries: SessionEntry[]): LedgerData | undefined {
  */
 export function extractLedger(
   entries: SessionEntry[],
-  extraFileOps?: { read?: Iterable<string>; written?: Iterable<string>; edited?: Iterable<string> },
+  cwd: string,
+  extraFileOps?: { written?: Iterable<string>; edited?: Iterable<string> },
 ): LedgerData {
   const prev = findPrevLedger(entries);
 
   const created = new Set<string>(prev?.createdFiles ?? []);
   const modified = new Set<string>(prev?.modifiedFiles ?? []);
-  const read = new Set<string>(prev?.readFiles ?? []);
   const commits: CommitRecord[] = [...(prev?.commits ?? [])];
   const seenCommitHashes = new Set<string>(commits.map((c) => c.hash.slice(0, 7)));
   const bashCommands = new Map<string, string>();
@@ -151,7 +134,6 @@ export function extractLedger(
   if (extraFileOps) {
     for (const f of extraFileOps.written ?? []) created.add(f);
     for (const f of extraFileOps.edited ?? []) modified.add(f);
-    for (const f of extraFileOps.read ?? []) read.add(f);
   }
 
   // Only scan entries after the last compaction to avoid duplicating previous data
@@ -191,12 +173,10 @@ export function extractLedger(
           created.add(filePath);
         } else if (name === "edit" && filePath) {
           modified.add(filePath);
-        } else if (name === "read" && filePath) {
-          read.add(filePath);
         } else if (name === "bash" && typeof args.command === "string") {
           bashCommands.set(part.id, args.command);
         } else if (name === "codemode" && typeof args.code === "string") {
-          extractCodemodeFileOps(args.code, created, modified, read);
+          extractCodemodeFileOps(args.code, created, modified);
         }
       }
       continue;
@@ -212,36 +192,28 @@ export function extractLedger(
     }
   }
 
-  // Files that were created or modified don't need to be repeated in readFiles
-  const readOnly = [...read].filter((f) => !created.has(f) && !modified.has(f)).sort();
+  // The same file may be named by relative and absolute paths, so resolve before deduplicating.
+  const createdFiles = new Set([...created].map((path) => absolutePath(path, cwd)));
+  const modifiedFiles = new Set([...modified].map((path) => absolutePath(path, cwd)));
 
   return {
-    createdFiles: [...created].sort(),
-    modifiedFiles: [...modified].sort(),
-    readFiles: readOnly,
+    createdFiles: [...createdFiles].sort(),
+    modifiedFiles: [...modifiedFiles].filter((path) => !createdFiles.has(path)).sort(),
     commits: commits.slice(-MAX_COMMITS),
     userMessages: userMessages.slice(-MAX_USER_MESSAGES),
   };
 }
 
-export function formatLedger(ledger: LedgerData): string {
+export function formatLedger(ledger: LedgerData, cwd: string): string {
   const sections: string[] = [];
 
-  const allFiles = [...ledger.createdFiles, ...ledger.modifiedFiles, ...ledger.readFiles];
-  if (allFiles.length > 0) {
-    const prefix = commonPathPrefix(allFiles);
-    const lines: string[] = ["## [Files And Changes]"];
-    if (prefix) lines.push(`Root: \`${prefix}\``);
-    if (ledger.createdFiles.length > 0) {
-      lines.push(`- Created: ${trimPaths(ledger.createdFiles, prefix).join(", ")}`);
-    }
-    if (ledger.modifiedFiles.length > 0) {
-      lines.push(`- Modified: ${trimPaths(ledger.modifiedFiles, prefix).join(", ")}`);
-    }
-    if (ledger.readFiles.length > 0) {
-      lines.push(`- Read: ${trimPaths(ledger.readFiles, prefix).join(", ")}`);
-    }
-    sections.push(lines.join("\n"));
+  const listFiles = (paths: string[]) => paths.map((path) => displayPath(path, cwd)).join(", ");
+  const fileLines: string[] = [];
+  if (ledger.createdFiles.length > 0) fileLines.push(`- Created: ${listFiles(ledger.createdFiles)}`);
+  if (ledger.modifiedFiles.length > 0) fileLines.push(`- Modified: ${listFiles(ledger.modifiedFiles)}`);
+  if (fileLines.length > 0) {
+    const heading = "## [Files And Changes] (may be incomplete, e.g. files edited via bash)";
+    sections.push([heading, ...fileLines].join("\n"));
   }
 
   if (ledger.commits.length > 0) {

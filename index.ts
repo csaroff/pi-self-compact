@@ -243,12 +243,12 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
   // Supply the model-authored handoff + deterministic VCC ledger + compact tail without an LLM call.
   // When pendingHandoff is null (manual /compact or overflow fallback), return undefined so Pi's
   // default summarizer handles it normally.
-  pi.on("session_before_compact", (event) => {
+  pi.on("session_before_compact", (event, ctx) => {
     if (!pendingHandoff) return undefined;
 
     const { handoff, keepTailTurns } = pendingHandoff;
-    const ledger = extractLedger(event.branchEntries, event.preparation.fileOps);
-    const ledgerText = formatLedger(ledger);
+    const ledger = extractLedger(event.branchEntries, ctx.cwd, event.preparation.fileOps);
+    const ledgerText = formatLedger(ledger, ctx.cwd);
     const { text: tailText, keptTurns } = buildCompactTail(
       event.branchEntries,
       keepTailTurns,
