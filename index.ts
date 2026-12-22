@@ -20,6 +20,12 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
   let pendingHandoff: PendingHandoff | null = null;
   let compacting = false;
 
+  const applyWindowCap = (ctx: ExtensionContext): void => {
+    // Pi's footer caches the window until the session gets a new entry. This one is
+    // never rendered or sent to the model.
+    if (capContextWindow(ctx.model) && ctx.mode === "tui") pi.appendEntry("self-compact-window-cap");
+  };
+
   const syncRecallVisibility = (ctx: ExtensionContext): void => {
     const hasCompaction = ctx.sessionManager
       .getBranch()
@@ -36,7 +42,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
 
   // Inject cache-stable compaction contract into the system prompt
   pi.on("before_agent_start", (event, ctx) => {
-    capContextWindow(ctx.model);
+    applyWindowCap(ctx);
     event.systemPromptOptions.sections.self_compact = buildSystemPromptSection(
       ctx.model?.contextWindow,
     );
@@ -44,7 +50,7 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
 
   // Reset watermarks and sync lazy recall visibility on session lifecycle changes
   pi.on("session_start", (_event, ctx) => {
-    capContextWindow(ctx.model);
+    applyWindowCap(ctx);
     nudges.reset();
     pendingHandoff = null;
     syncRecallVisibility(ctx);
@@ -61,11 +67,11 @@ export default function selfCompactExtension(pi: ExtensionAPI): void {
     syncRecallVisibility(ctx);
   });
 
-  pi.on("model_select", (_event, ctx) => capContextWindow(ctx.model));
+  pi.on("model_select", (_event, ctx) => applyWindowCap(ctx));
 
   // One-shot steering nudges at 70% and 87% context usage
   pi.on("turn_end", (_event, ctx) => {
-    capContextWindow(ctx.model);
+    applyWindowCap(ctx);
     if (pendingHandoff || compacting) return;
     const usage = ctx.getContextUsage();
     const nudge = nudges.check(usage?.percent);
