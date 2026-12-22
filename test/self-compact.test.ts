@@ -404,3 +404,43 @@ test("models above 500k are treated as 500k models, so it compacts around 350k-4
   handlers.get("model_select")!({}, ctx);
   assert.equal(ctx.model.contextWindow, 200_000);
 });
+
+test("capping the window refreshes the footer, which caches usage until the session gets a new entry", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let entryCount = 0;
+  selfCompactExtension({
+    on: (event: string, fn: (...args: any[]) => any) => handlers.set(event, fn),
+    registerTool() {},
+    getActiveTools: () => [],
+    setActiveTools() {},
+    appendEntry: () => entryCount++,
+  } as any);
+
+  const ctx = {
+    mode: "tui",
+    model: { contextWindow: 1_000_000 },
+    sessionManager: { getBranch: () => [] },
+  };
+
+  // Pi draws the footer before session_start. Like Pi's, this one only recomputes
+  // when the entry count or the model object changes, not when its window does.
+  let cached: { entryCount: number; model: object; window: number } | undefined;
+  const footerWindow = () => {
+    if (cached?.entryCount !== entryCount || cached.model !== ctx.model) {
+      cached = { entryCount, model: ctx.model, window: ctx.model.contextWindow };
+    }
+    return cached.window;
+  };
+  assert.equal(footerWindow(), 1_000_000);
+
+  handlers.get("session_start")!({}, ctx);
+  assert.equal(footerWindow(), 500_000);
+
+  // Entries are saved with the session, so add one only when the cap changes something.
+  handlers.get("model_select")!({}, ctx);
+  assert.equal(entryCount, 1);
+
+  // Without a footer there is nothing to refresh.
+  handlers.get("session_start")!({}, { ...ctx, mode: "rpc", model: { contextWindow: 1_000_000 } });
+  assert.equal(entryCount, 1);
+});
