@@ -93,19 +93,17 @@ test("deterministic ledger extracts files (including codemode), commits, and use
     customEntry("e3", "self-compact-nudge", "[Context ~70%] ..."),
   ];
 
-  const ledger = extractLedger(entries);
+  const ledger = extractLedger(entries, "/repo");
   assert.deepEqual(ledger.createdFiles, ["/repo/src/auth/refresh.test.ts"]);
   assert.deepEqual(ledger.modifiedFiles, ["/repo/src/auth/session.ts"]);
-  // session.ts was modified so it should not be duplicated in readFiles
-  assert.deepEqual(ledger.readFiles, ["/repo/src/auth/token.ts"]);
   assert.deepEqual(ledger.commits, [{ hash: "9ab12cd", subject: "fix: refresh token" }]);
   assert.deepEqual(ledger.userMessages, ["Fix the auth bug in session refresh"]);
 
-  const formatted = formatLedger(ledger);
-  assert.match(formatted, /Root: `\/repo\/src\/auth\/`/);
-  assert.match(formatted, /- Created: refresh\.test\.ts/);
-  assert.match(formatted, /- Modified: session\.ts/);
-  assert.match(formatted, /- Read: token\.ts/);
+  const formatted = formatLedger(ledger, "/repo");
+  assert.match(formatted, /- Created: src\/auth\/refresh\.test\.ts/);
+  assert.match(formatted, /- Modified: src\/auth\/session\.ts/);
+  // Files that were only read say little about the work, so they are left out.
+  assert.doesNotMatch(formatted, /token\.ts/);
   assert.match(formatted, /- `9ab12cd`: fix: refresh token/);
 });
 
@@ -116,6 +114,44 @@ function at(entry: SessionEntry, start: number, end = start): SessionEntry {
   timed.timestamp = new Date(end * 1000).toISOString();
   return timed;
 }
+
+test("ledger lists each changed file once, however its path was written", () => {
+  const edit = (id: string, name: string, path: string) =>
+    assistantEntry(id, [{ type: "toolCall", id, name, arguments: { path } }]);
+  const entries: SessionEntry[] = [
+    // Ledgers saved by earlier versions can hold the same file in both styles.
+    {
+      type: "compaction",
+      id: "cmp",
+      summary: "...",
+      details: {
+        version: 1,
+        ledger: {
+          createdFiles: ["/repo/src/flow.py"],
+          modifiedFiles: ["/repo/src/flow.py", "src/flow.py", "src/crop.py"],
+          readFiles: ["src/flow.py"],
+          commits: [],
+          userMessages: [],
+        },
+      },
+    } as unknown as SessionEntry,
+    edit("e1", "edit", "/repo/src/crop.py"),
+    edit("e2", "edit", "./src/crop.py"),
+    edit("e3", "write", "/tmp/sweep.py"),
+  ];
+
+  // A created file that was edited later is still listed only as created. Files
+  // outside the working directory keep their full path. Shell edits can't be seen,
+  // so the heading warns that the list may be incomplete.
+  assert.equal(
+    formatLedger(extractLedger(entries, "/repo"), "/repo"),
+    [
+      "## [Files And Changes] (may be incomplete, e.g. files edited via bash)",
+      "- Created: src/flow.py, /tmp/sweep.py",
+      "- Modified: src/crop.py",
+    ].join("\n"),
+  );
+});
 
 test("compact tail reads like a collapsed transcript: prose stays, tool calls become one line", () => {
   const entries: SessionEntry[] = [
@@ -250,7 +286,7 @@ test("ledger finds quiet commits that are printed by git log", () => {
     ),
     // Browsing history is not committing.
     ...bash("r3", "git log --oneline -1", "02ab0b9 feat: someone else's work"),
-  ]);
+  ], "/repo");
   assert.deepEqual(ledger.commits, [
     { hash: "b2793e9", subject: "feat: pipe the oil block" },
     { hash: "b53803c", subject: "fix: share chests" },
@@ -353,6 +389,7 @@ test("end-to-end extension flow: compact_context -> agent_end -> session_before_
   // agent_end triggers ctx.compact(), which invokes session_before_compact and then onComplete
   let committedCompaction: any = null;
   const fakeCtx = {
+    cwd: "/repo",
     hasUI: false,
     sessionManager: {
       getBranch: () => branchEntries,
@@ -361,7 +398,7 @@ test("end-to-end extension flow: compact_context -> agent_end -> session_before_
       committedCompaction = beforeCompact({
         branchEntries,
         preparation: { tokensBefore: 95_000, fileOps: { read: new Set(), written: new Set(), edited: new Set() } },
-      });
+      }, fakeCtx);
       // Simulate Pi appending the compaction entry to the branch
       branchEntries.push({
         type: "compaction",
